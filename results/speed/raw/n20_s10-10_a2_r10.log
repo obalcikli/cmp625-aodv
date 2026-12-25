@@ -1,0 +1,3 @@
+nNodes=20 mobility=gm speed=10.000-10.000 alpha=2.000 run=10
+  PDR=76.449%  delay=32.247 ms  throughput=131.575 kbps
+  control: RREQ=3617 RREP=3238 RERR=197 RREP-ACK=0  NRL=1.323

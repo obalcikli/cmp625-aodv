@@ -1,0 +1,203 @@
+diff --git a/src/aodv/CMakeLists.txt b/src/aodv/CMakeLists.txt
+index eebb269..b29c788 100644
+--- a/src/aodv/CMakeLists.txt
++++ b/src/aodv/CMakeLists.txt
+@@ -21,6 +21,7 @@ build_lib(
+   LIBRARIES_TO_LINK
+     ${libapplications}
+     ${libinternet-apps}
++    ${libmobility}
+     ${libwifi}
+   TEST_SOURCES
+     test/aodv-id-cache-test-suite.cc
+diff --git a/src/aodv/model/aodv-routing-protocol.cc b/src/aodv/model/aodv-routing-protocol.cc
+index 6462ff3..b949082 100644
+--- a/src/aodv/model/aodv-routing-protocol.cc
++++ b/src/aodv/model/aodv-routing-protocol.cc
+@@ -19,7 +19,11 @@
+ #include "ns3/adhoc-wifi-mac.h"
+ #include "ns3/boolean.h"
+ #include "ns3/iana-internet-protocol-numbers.h"
++#include "ns3/double.h"
+ #include "ns3/inet-socket-address.h"
++#include "ns3/ipv4.h"
++#include "ns3/mobility-model.h"
++#include "ns3/node-list.h"
+ #include "ns3/log.h"
+ #include "ns3/pointer.h"
+ #include "ns3/random-variable-stream.h"
+@@ -31,6 +35,7 @@
+ #include "ns3/wifi-net-device.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <limits>
+ 
+ #undef NS_LOG_APPEND_CONTEXT
+@@ -157,6 +162,10 @@ RoutingProtocol::RoutingProtocol()
+       m_destinationOnly(false),
+       m_gratuitousReply(true),
+       m_enableHello(false),
++      m_velocityAlpha(0.0),
++      m_velocityMax(30.0),
++      m_velocityDelayUnit(MilliSeconds(10)),
++      m_velocityMaxDelay(MilliSeconds(50)),
+       m_routingTable(m_deletePeriod),
+       m_queue(m_maxQueueLen, m_maxQueueTime),
+       m_requestId(0),
+@@ -323,6 +332,29 @@ RoutingProtocol::GetTypeId()
+                           MakeBooleanAccessor(&RoutingProtocol::SetBroadcastEnable,
+                                               &RoutingProtocol::GetBroadcastEnable),
+                           MakeBooleanChecker())
++            .AddAttribute("VelocityAlpha",
++                          "Velocity-aware extension: penalty weight alpha. 0 = standard AODV.",
++                          DoubleValue(0.0),
++                          MakeDoubleAccessor(&RoutingProtocol::m_velocityAlpha),
++                          MakeDoubleChecker<double>(0.0))
++            .AddAttribute("VelocityMax",
++                          "Velocity-aware extension: maximum node speed V_max [m/s] used to "
++                          "normalize the relative speed.",
++                          DoubleValue(30.0),
++                          MakeDoubleAccessor(&RoutingProtocol::m_velocityMax),
++                          MakeDoubleChecker<double>(0.001))
++            .AddAttribute("VelocityDelayUnit",
++                          "Velocity-aware extension: RREQ forwarding delay per unit of "
++                          "normalized penalty.",
++                          TimeValue(MilliSeconds(10)),
++                          MakeTimeAccessor(&RoutingProtocol::m_velocityDelayUnit),
++                          MakeTimeChecker())
++            .AddAttribute("VelocityMaxDelay",
++                          "Velocity-aware extension: upper bound of the velocity-dependent "
++                          "RREQ forwarding delay.",
++                          TimeValue(MilliSeconds(50)),
++                          MakeTimeAccessor(&RoutingProtocol::m_velocityMaxDelay),
++                          MakeTimeChecker())
+             .AddAttribute("UniformRv",
+                           "Access to the underlying UniformRandomVariable",
+                           StringValue("ns3::UniformRandomVariable"),
+@@ -511,6 +543,15 @@ RoutingProtocol::RouteInput(Ptr<const Packet> p,
+         DeferredRouteOutputTag tag;
+         if (p->PeekPacketTag(tag))
+         {
++            // Bugfix (CMP625 project): a packet addressed to this node itself (e.g. an ICMP
++            // "no route" error generated for one of our own dropped packets) must not trigger a
++            // route discovery. Queuing it can evict another own packet, whose error callback
++            // generates a new ICMP to ourselves, looping forever at the same simulation time.
++            if (IsMyOwnAddress(dst))
++            {
++                NS_LOG_DEBUG("Drop deferred packet " << p->GetUid() << " addressed to self");
++                return true;
++            }
+             DeferredRouteOutput(p, header, ucb, ecb);
+             return true;
+         }
+@@ -1509,7 +1550,15 @@ RoutingProtocol::RecvRequest(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address sr
+             destination = iface.GetBroadcast();
+         }
+         m_lastBcastTime = Simulator::Now();
+-        Simulator::Schedule(MilliSeconds(m_uniformRandomVariable->GetInteger(0, 10)),
++        // Velocity-aware extension: RREQs arriving over links with high relative speed are
++        // re-broadcast later, so the copy reaching the destination first (the one AODV keeps)
++        // tends to have travelled over the most stable path.
++        Time jitter = MilliSeconds(m_uniformRandomVariable->GetInteger(0, 10));
++        Time extra = GetVelocityForwardDelay(src);
++        NS_LOG_DEBUG("Forward RREQ " << rreqHeader.GetId() << " from " << src << " jitter "
++                                     << jitter.As(Time::MS) << " velocity delay "
++                                     << extra.As(Time::MS));
++        Simulator::Schedule(jitter + extra,
+                             &RoutingProtocol::SendTo,
+                             this,
+                             socket,
+@@ -1518,6 +1567,48 @@ RoutingProtocol::RecvRequest(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address sr
+     }
+ }
+ 
++double
++RoutingProtocol::GetVelocityPenalty(Ipv4Address src) const
++{
++    NS_LOG_FUNCTION(this << src);
++    Ptr<MobilityModel> self = m_ipv4->GetObject<MobilityModel>();
++    if (!self)
++    {
++        return 0.0;
++    }
++    Ptr<MobilityModel> nbr;
++    for (auto it = NodeList::Begin(); it != NodeList::End(); ++it)
++    {
++        Ptr<Ipv4> ipv4 = (*it)->GetObject<Ipv4>();
++        if (ipv4 && ipv4->GetInterfaceForAddress(src) >= 0)
++        {
++            nbr = (*it)->GetObject<MobilityModel>();
++            break;
++        }
++    }
++    if (!nbr)
++    {
++        return 0.0;
++    }
++    Vector a = self->GetVelocity();
++    Vector b = nbr->GetVelocity();
++    double dx = a.x - b.x;
++    double dy = a.y - b.y;
++    double dz = a.z - b.z;
++    return std::sqrt(dx * dx + dy * dy + dz * dz) / m_velocityMax;
++}
++
++Time
++RoutingProtocol::GetVelocityForwardDelay(Ipv4Address src) const
++{
++    if (m_velocityAlpha <= 0.0)
++    {
++        return Seconds(0);
++    }
++    Time d = m_velocityDelayUnit * (m_velocityAlpha * GetVelocityPenalty(src));
++    return std::min(d, m_velocityMaxDelay);
++}
++
+ void
+ RoutingProtocol::SendReply(const RreqHeader& rreqHeader, const RoutingTableEntry& toOrigin)
+ {
+diff --git a/src/aodv/model/aodv-routing-protocol.h b/src/aodv/model/aodv-routing-protocol.h
+index 4c1a53e..9178d52 100644
+--- a/src/aodv/model/aodv-routing-protocol.h
++++ b/src/aodv/model/aodv-routing-protocol.h
+@@ -250,6 +250,12 @@ class RoutingProtocol : public Ipv4RoutingProtocol
+     bool m_enableHello;      ///< Indicates whether a hello messages enable
+     bool m_enableBroadcast;  ///< Indicates whether a a broadcast data packets forwarding enable
+ 
++    // Velocity-aware route selection (CMP625 project extension, not part of RFC 3561)
++    double m_velocityAlpha;    ///< Penalty weight alpha; 0 disables the extension (standard AODV)
++    double m_velocityMax;      ///< Maximum UAV speed V_max [m/s] used to normalize |v_i - v_j|
++    Time m_velocityDelayUnit;  ///< Forwarding delay added per unit of normalized penalty
++    Time m_velocityMaxDelay;   ///< Upper bound for the velocity-dependent forwarding delay
++
+     /// IP protocol
+     Ptr<Ipv4> m_ipv4;
+     /// Raw unicast socket per each IP interface, map socket -> iface address (IP + mask)
+@@ -381,6 +387,26 @@ class RoutingProtocol : public Ipv4RoutingProtocol
+      * @param src sender address
+      */
+     void RecvRequest(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address src);
++    /**
++     * Velocity-aware extension: compute the normalized relative speed between this node and
++     * the neighbor that sent us a packet, |v_self - v_nbr| / V_max.
++     *
++     * The neighbor velocity is read from its MobilityModel (simulation-level "oracle"
++     * abstraction; a real deployment would learn it from HELLO messages / GPS).
++     *
++     * @param src IPv4 address of the neighbor (previous hop)
++     * @return the normalized penalty (>= 0), or 0 if velocities are unavailable
++     */
++    double GetVelocityPenalty(Ipv4Address src) const;
++    /**
++     * Velocity-aware extension: extra delay applied before re-broadcasting a RREQ.
++     *
++     * delay = min(alpha * penalty * DelayUnit, MaxDelay)
++     *
++     * @param src IPv4 address of the previous hop of the RREQ
++     * @return the extra forwarding delay (zero when alpha == 0)
++     */
++    Time GetVelocityForwardDelay(Ipv4Address src) const;
+     /**
+      * Receive RREP
+      * @param p packet

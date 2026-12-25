@@ -1,0 +1,2 @@
+nNodes,mobility,minSpeed,maxSpeed,range,alpha,vMax,delayUnitMs,maxDelayMs,destOnly,nFlows,packetRate,simTime,seed,run,txPackets,rxPackets,pdr,delayMs,throughputKbps,rreq,rrep,rerr,rrepAck,ctrlPackets,ctrlBytes,nrl
+50,rwp,10,30,500,4,30,10,50,1,10,4,200,12345,8,6971,5839,83.7613,19.2215,144.14,13688,6308,273,0,20269,1026560,3.47131

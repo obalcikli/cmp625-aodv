@@ -1,0 +1,734 @@
+diff --git a/src/aodv/CMakeLists.txt b/src/aodv/CMakeLists.txt
+index eebb269..b29c788 100644
+--- a/src/aodv/CMakeLists.txt
++++ b/src/aodv/CMakeLists.txt
+@@ -21,6 +21,7 @@ build_lib(
+   LIBRARIES_TO_LINK
+     ${libapplications}
+     ${libinternet-apps}
++    ${libmobility}
+     ${libwifi}
+   TEST_SOURCES
+     test/aodv-id-cache-test-suite.cc
+diff --git a/src/aodv/model/aodv-routing-protocol.cc b/src/aodv/model/aodv-routing-protocol.cc
+index 6462ff3..fd33ebd 100644
+--- a/src/aodv/model/aodv-routing-protocol.cc
++++ b/src/aodv/model/aodv-routing-protocol.cc
+@@ -19,7 +19,12 @@
+ #include "ns3/adhoc-wifi-mac.h"
+ #include "ns3/boolean.h"
+ #include "ns3/iana-internet-protocol-numbers.h"
++#include "ns3/double.h"
+ #include "ns3/inet-socket-address.h"
++#include "ns3/integer.h"
++#include "ns3/ipv4.h"
++#include "ns3/mobility-model.h"
++#include "ns3/node-list.h"
+ #include "ns3/log.h"
+ #include "ns3/pointer.h"
+ #include "ns3/random-variable-stream.h"
+@@ -31,6 +36,7 @@
+ #include "ns3/wifi-net-device.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <limits>
+ 
+ #undef NS_LOG_APPEND_CONTEXT
+@@ -132,6 +138,78 @@ class DeferredRouteOutputTag : public Tag
+ 
+ NS_OBJECT_ENSURE_REGISTERED(DeferredRouteOutputTag);
+ 
++/**
++ * @ingroup aodv
++ * @brief ID of the RREQ a RREP answers (CMP625 project).
++ *
++ * RREP messages do not carry the RREQ ID. This simulation-only tag is used to detect RREPs that
++ * arrive after the originator has already sent a newer RREQ. It never influences the protocol.
++ */
++class AnsweredRreqTag : public Tag
++{
++  public:
++    /**
++     * @brief Constructor
++     * @param id the RREQ ID
++     */
++    AnsweredRreqTag(uint32_t id = 0)
++        : m_id(id)
++    {
++    }
++
++    /**
++     * @brief Get the type ID.
++     * @return the object TypeId
++     */
++    static TypeId GetTypeId()
++    {
++        static TypeId tid = TypeId("ns3::aodv::AnsweredRreqTag")
++                                .SetParent<Tag>()
++                                .SetGroupName("Aodv")
++                                .AddConstructor<AnsweredRreqTag>();
++        return tid;
++    }
++
++    TypeId GetInstanceTypeId() const override
++    {
++        return GetTypeId();
++    }
++
++    /**
++     * @brief Get the RREQ ID
++     * @return the RREQ ID
++     */
++    uint32_t GetId() const
++    {
++        return m_id;
++    }
++
++    uint32_t GetSerializedSize() const override
++    {
++        return sizeof(uint32_t);
++    }
++
++    void Serialize(TagBuffer i) const override
++    {
++        i.WriteU32(m_id);
++    }
++
++    void Deserialize(TagBuffer i) override
++    {
++        m_id = i.ReadU32();
++    }
++
++    void Print(std::ostream& os) const override
++    {
++        os << "AnsweredRreqTag: RREQ ID = " << m_id;
++    }
++
++  private:
++    uint32_t m_id; ///< the RREQ ID
++};
++
++NS_OBJECT_ENSURE_REGISTERED(AnsweredRreqTag);
++
+ //-----------------------------------------------------------------------------
+ RoutingProtocol::RoutingProtocol()
+     : m_rreqRetries(2),
+@@ -157,6 +235,11 @@ RoutingProtocol::RoutingProtocol()
+       m_destinationOnly(false),
+       m_gratuitousReply(true),
+       m_enableHello(false),
++      m_velocityAlpha(0.0),
++      m_velocityMax(30.0),
++      m_velocityDelayUnit(MilliSeconds(10)),
++      m_velocityMaxDelay(MilliSeconds(50)),
++      m_velocityRandomControl(false),
+       m_routingTable(m_deletePeriod),
+       m_queue(m_maxQueueLen, m_maxQueueTime),
+       m_requestId(0),
+@@ -172,6 +255,7 @@ RoutingProtocol::RoutingProtocol()
+       m_lastBcastTime()
+ {
+     m_nb.SetCallback(MakeCallback(&RoutingProtocol::SendRerrWhenBreaksLinkToNextHop, this));
++    m_routingTable.SetRouteEventCallback(MakeCallback(&RoutingProtocol::NotifyRouteEvent, this));
+ }
+ 
+ TypeId
+@@ -323,11 +407,60 @@ RoutingProtocol::GetTypeId()
+                           MakeBooleanAccessor(&RoutingProtocol::SetBroadcastEnable,
+                                               &RoutingProtocol::GetBroadcastEnable),
+                           MakeBooleanChecker())
++            .AddAttribute("VelocityAlpha",
++                          "Velocity-aware extension: penalty weight alpha. 0 = standard AODV.",
++                          DoubleValue(0.0),
++                          MakeDoubleAccessor(&RoutingProtocol::m_velocityAlpha),
++                          MakeDoubleChecker<double>(0.0))
++            .AddAttribute("VelocityMax",
++                          "Velocity-aware extension: maximum node speed V_max [m/s] used to "
++                          "normalize the relative speed.",
++                          DoubleValue(30.0),
++                          MakeDoubleAccessor(&RoutingProtocol::m_velocityMax),
++                          MakeDoubleChecker<double>(0.001))
++            .AddAttribute("VelocityDelayUnit",
++                          "Velocity-aware extension: RREQ processing delay per unit of "
++                          "normalized penalty.",
++                          TimeValue(MilliSeconds(10)),
++                          MakeTimeAccessor(&RoutingProtocol::m_velocityDelayUnit),
++                          MakeTimeChecker())
++            .AddAttribute("VelocityMaxDelay",
++                          "Velocity-aware extension: upper bound of the velocity-dependent "
++                          "RREQ processing delay.",
++                          TimeValue(MilliSeconds(50)),
++                          MakeTimeAccessor(&RoutingProtocol::m_velocityMaxDelay),
++                          MakeTimeChecker())
++            .AddAttribute("VelocityRandomControl",
++                          "Velocity-aware extension, control experiment: compute the delay from "
++                          "the speed of a random node instead of the previous hop.",
++                          BooleanValue(false),
++                          MakeBooleanAccessor(&RoutingProtocol::m_velocityRandomControl),
++                          MakeBooleanChecker())
+             .AddAttribute("UniformRv",
+                           "Access to the underlying UniformRandomVariable",
+                           StringValue("ns3::UniformRandomVariable"),
+                           MakePointerAccessor(&RoutingProtocol::m_uniformRandomVariable),
+-                          MakePointerChecker<UniformRandomVariable>());
++                          MakePointerChecker<UniformRandomVariable>())
++            .AddTraceSource("RreqDelay",
++                            "Velocity delay applied to a received RREQ copy.",
++                            MakeTraceSourceAccessor(&RoutingProtocol::m_rreqDelayTrace),
++                            "ns3::aodv::RoutingProtocol::RreqDelayTracedCallback")
++            .AddTraceSource("RreqOriginated",
++                            "This node originates a RREQ.",
++                            MakeTraceSourceAccessor(&RoutingProtocol::m_rreqOriginatedTrace),
++                            "ns3::aodv::RoutingProtocol::RreqOriginatedTracedCallback")
++            .AddTraceSource("RreqTimeout",
++                            "A RREQ attempt of this node timed out without a route.",
++                            MakeTraceSourceAccessor(&RoutingProtocol::m_rreqTimeoutTrace),
++                            "ns3::aodv::RoutingProtocol::RreqTimeoutTracedCallback")
++            .AddTraceSource("RrepAtOrigin",
++                            "A RREP answering a RREQ of this node was received.",
++                            MakeTraceSourceAccessor(&RoutingProtocol::m_rrepAtOriginTrace),
++                            "ns3::aodv::RoutingProtocol::RrepAtOriginTracedCallback")
++            .AddTraceSource("RouteEvent",
++                            "A VALID route appeared, changed its next hop or ended.",
++                            MakeTraceSourceAccessor(&RoutingProtocol::m_routeEventTrace),
++                            "ns3::aodv::RoutingProtocol::RouteEventTracedCallback");
+     return tid;
+ }
+ 
+@@ -511,6 +644,15 @@ RoutingProtocol::RouteInput(Ptr<const Packet> p,
+         DeferredRouteOutputTag tag;
+         if (p->PeekPacketTag(tag))
+         {
++            // Bugfix (CMP625 project): a packet addressed to this node itself (e.g. an ICMP
++            // "no route" error generated for one of our own dropped packets) must not trigger a
++            // route discovery. Queuing it can evict another own packet, whose error callback
++            // generates a new ICMP to ourselves, looping forever at the same simulation time.
++            if (IsMyOwnAddress(dst))
++            {
++                NS_LOG_DEBUG("Drop deferred packet " << p->GetUid() << " addressed to self");
++                return true;
++            }
+             DeferredRouteOutput(p, header, ucb, ecb);
+             return true;
+         }
+@@ -1053,8 +1195,10 @@ RoutingProtocol::SendRequest(Ipv4Address dst)
+     RoutingTableEntry rt;
+     // Using the Hop field in Routing Table to manage the expanding ring search
+     uint16_t ttl = m_ttlStart;
++    bool newDiscovery = true;
+     if (m_routingTable.LookupRoute(dst, rt))
+     {
++        newDiscovery = (rt.GetFlag() != IN_SEARCH);
+         if (rt.GetFlag() != IN_SEARCH)
+         {
+             ttl = std::min<uint16_t>(rt.GetHop() + m_ttlIncrement, m_netDiameter);
+@@ -1118,6 +1262,8 @@ RoutingProtocol::SendRequest(Ipv4Address dst)
+     rreqHeader.SetOriginSeqno(m_seqNo);
+     m_requestId++;
+     rreqHeader.SetId(m_requestId);
++    m_latestRreqId[dst] = m_requestId;
++    m_rreqOriginatedTrace(dst, m_requestId, newDiscovery);
+ 
+     // Send RREQ as subnet directed broadcast from each interface used by aodv
+     for (auto j = m_socketAddresses.begin(); j != m_socketAddresses.end(); ++j)
+@@ -1231,7 +1377,18 @@ RoutingProtocol::RecvAodv(Ptr<Socket> socket)
+     switch (tHeader.Get())
+     {
+     case AODVTYPE_RREQ: {
+-        RecvRequest(packet, receiver, sender);
++        if (m_velocityAlpha <= 0.0)
++        {
++            RecvRequest(packet, receiver, sender); // standard AODV
++            break;
++        }
++        // Velocity-aware extension: every copy of a RREQ waits in proportion to the relative speed
++        // of the link it arrived on, before the duplicate check. The copy processed first, which
++        // is the one AODV keeps, is thus the one with the smallest accumulated delay including the
++        // last hop to the destination, even if a copy over a less stable link came earlier.
++        Time delay = GetVelocityDelay(sender);
++        m_rreqDelayTrace(delay);
++        Simulator::Schedule(delay, &RoutingProtocol::RecvRequest, this, packet, receiver, sender);
+         break;
+     }
+     case AODVTYPE_RREP: {
+@@ -1471,7 +1628,10 @@ RoutingProtocol::RecvRequest(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address sr
+             if (!rreqHeader.GetDestinationOnly() && toDst.GetFlag() == VALID)
+             {
+                 m_routingTable.LookupRoute(origin, toOrigin);
+-                SendReplyByIntermediateNode(toDst, toOrigin, rreqHeader.GetGratuitousRrep());
++                SendReplyByIntermediateNode(toDst,
++                                            toOrigin,
++                                            rreqHeader.GetGratuitousRrep(),
++                                            rreqHeader.GetId());
+                 return;
+             }
+             rreqHeader.SetDstSeqno(toDst.GetSeqNo());
+@@ -1518,6 +1678,69 @@ RoutingProtocol::RecvRequest(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address sr
+     }
+ }
+ 
++Time
++RoutingProtocol::GetVelocityDelay(Ipv4Address src)
++{
++    NS_LOG_FUNCTION(this << src);
++    Ptr<Node> self = m_ipv4->GetObject<Node>();
++    Ptr<Node> other;
++    for (auto it = NodeList::Begin(); it != NodeList::End(); ++it)
++    {
++        Ptr<Ipv4> ipv4 = (*it)->GetObject<Ipv4>();
++        if (ipv4 && ipv4->GetInterfaceForAddress(src) >= 0)
++        {
++            other = *it;
++            break;
++        }
++    }
++    if (m_velocityRandomControl)
++    {
++        // All nodes except this one and the previous hop, by increasing ID
++        std::vector<Ptr<Node>> candidates;
++        for (auto it = NodeList::Begin(); it != NodeList::End(); ++it)
++        {
++            if (*it != self && *it != other)
++            {
++                candidates.push_back(*it);
++            }
++        }
++        if (candidates.empty())
++        {
++            return Seconds(0);
++        }
++        if (!m_velocityControlRv)
++        {
++            // The stream must be given at construction: the default (-1) would already consume
++            // an automatic stream number.
++            m_velocityControlRv = CreateObjectWithAttributes<UniformRandomVariable>(
++                "Stream",
++                IntegerValue(VELOCITY_CONTROL_STREAM_BASE + self->GetId()));
++        }
++        other = candidates[m_velocityControlRv->GetInteger(0, candidates.size() - 1)];
++    }
++    Ptr<MobilityModel> a = self->GetObject<MobilityModel>();
++    Ptr<MobilityModel> b = other ? other->GetObject<MobilityModel>() : nullptr;
++    if (!a || !b)
++    {
++        return Seconds(0);
++    }
++    double dV = (a->GetVelocity() - b->GetVelocity()).GetLength();
++    double ms = std::min(m_velocityAlpha * dV / m_velocityMax *
++                             m_velocityDelayUnit.ToDouble(Time::MS),
++                         m_velocityMaxDelay.ToDouble(Time::MS));
++    // Rounded so that results do not depend on the last bits of the floating-point arithmetic
++    return MicroSeconds(std::llround(ms * 1000.0));
++}
++
++void
++RoutingProtocol::NotifyRouteEvent(Ipv4Address dst,
++                                  Ipv4Address nextHop,
++                                  RouteEvent event,
++                                  Time when)
++{
++    m_routeEventTrace(dst, nextHop, event, when);
++}
++
+ void
+ RoutingProtocol::SendReply(const RreqHeader& rreqHeader, const RoutingTableEntry& toOrigin)
+ {
+@@ -1541,6 +1764,7 @@ RoutingProtocol::SendReply(const RreqHeader& rreqHeader, const RoutingTableEntry
+     SocketIpTtlTag tag;
+     tag.SetTtl(toOrigin.GetHop());
+     packet->AddPacketTag(tag);
++    packet->AddPacketTag(AnsweredRreqTag(rreqHeader.GetId()));
+     packet->AddHeader(rrepHeader);
+     TypeHeader tHeader(AODVTYPE_RREP);
+     packet->AddHeader(tHeader);
+@@ -1552,7 +1776,8 @@ RoutingProtocol::SendReply(const RreqHeader& rreqHeader, const RoutingTableEntry
+ void
+ RoutingProtocol::SendReplyByIntermediateNode(RoutingTableEntry& toDst,
+                                              RoutingTableEntry& toOrigin,
+-                                             bool gratRep)
++                                             bool gratRep,
++                                             uint32_t rreqId)
+ {
+     NS_LOG_FUNCTION(this);
+     RrepHeader rrepHeader(/*prefixSize=*/0,
+@@ -1582,6 +1807,7 @@ RoutingProtocol::SendReplyByIntermediateNode(RoutingTableEntry& toDst,
+     SocketIpTtlTag tag;
+     tag.SetTtl(toOrigin.GetHop());
+     packet->AddPacketTag(tag);
++    packet->AddPacketTag(AnsweredRreqTag(rreqId));
+     packet->AddHeader(rrepHeader);
+     TypeHeader tHeader(AODVTYPE_RREP);
+     packet->AddHeader(tHeader);
+@@ -1709,8 +1935,15 @@ RoutingProtocol::RecvReply(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address send
+         rrepHeader.SetAckRequired(false);
+     }
+     NS_LOG_LOGIC("receiver " << receiver << " origin " << rrepHeader.GetOrigin());
++    AnsweredRreqTag answered;
++    bool hasAnswered = p->PeekPacketTag(answered);
+     if (IsMyOwnAddress(rrepHeader.GetOrigin()))
+     {
++        auto latest = m_latestRreqId.find(dst);
++        if (hasAnswered && latest != m_latestRreqId.end())
++        {
++            m_rrepAtOriginTrace(dst, answered.GetId(), latest->second);
++        }
+         if (toDst.GetFlag() == IN_SEARCH)
+         {
+             m_routingTable.Update(newEntry);
+@@ -1763,6 +1996,10 @@ RoutingProtocol::RecvReply(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address send
+     SocketIpTtlTag ttl;
+     ttl.SetTtl(tag.GetTtl() - 1);
+     packet->AddPacketTag(ttl);
++    if (hasAnswered)
++    {
++        packet->AddPacketTag(answered);
++    }
+     packet->AddHeader(rrepHeader);
+     TypeHeader tHeader(AODVTYPE_RREP);
+     packet->AddHeader(tHeader);
+@@ -1896,6 +2133,8 @@ RoutingProtocol::RouteRequestTimerExpire(Ipv4Address dst)
+         NS_LOG_LOGIC("route to " << dst << " found");
+         return;
+     }
++    m_rreqTimeoutTrace(dst,
++                       toDst.GetRreqCnt() == m_rreqRetries || toDst.GetFlag() != IN_SEARCH);
+     /*
+      *  If a route discovery has been attempted RreqRetries times at the maximum TTL without
+      *  receiving any RREP, all data packets destined for the corresponding destination SHOULD be
+diff --git a/src/aodv/model/aodv-routing-protocol.h b/src/aodv/model/aodv-routing-protocol.h
+index 4c1a53e..2f8552a 100644
+--- a/src/aodv/model/aodv-routing-protocol.h
++++ b/src/aodv/model/aodv-routing-protocol.h
+@@ -28,6 +28,7 @@
+ #include "ns3/node.h"
+ #include "ns3/output-stream-wrapper.h"
+ #include "ns3/random-variable-stream.h"
++#include "ns3/traced-callback.h"
+ 
+ #include <map>
+ 
+@@ -54,6 +55,52 @@ class RoutingProtocol : public Ipv4RoutingProtocol
+     static TypeId GetTypeId();
+     static const uint32_t AODV_PORT;
+ 
++    /**
++     * First RNG stream used by the random-penalty control; node i uses stream base + i.
++     * A fixed (non-automatic) number is required: an automatically assigned stream would shift
++     * the streams of every random variable created later, e.g. those choosing traffic pairs.
++     */
++    static const int64_t VELOCITY_CONTROL_STREAM_BASE = 1000000;
++
++    /**
++     * TracedCallback signature: velocity delay applied to a received RREQ copy.
++     * @param [in] delay the applied delay
++     */
++    typedef void (*RreqDelayTracedCallback)(Time delay);
++    /**
++     * TracedCallback signature: this node originates a RREQ.
++     * @param [in] dst the searched destination
++     * @param [in] id the RREQ ID
++     * @param [in] newDiscovery false for a further attempt (larger ring or retry) of a search
++     */
++    typedef void (*RreqOriginatedTracedCallback)(Ipv4Address dst, uint32_t id, bool newDiscovery);
++    /**
++     * TracedCallback signature: a RREQ attempt timed out without a route.
++     * @param [in] dst the searched destination
++     * @param [in] gaveUp true if the search was abandoned
++     */
++    typedef void (*RreqTimeoutTracedCallback)(Ipv4Address dst, bool gaveUp);
++    /**
++     * TracedCallback signature: a RREP answering one of our RREQs reached us.
++     * @param [in] dst the destination
++     * @param [in] answeredId ID of the RREQ that caused this RREP
++     * @param [in] latestId ID of the last RREQ originated for dst; larger = late RREP
++     */
++    typedef void (*RrepAtOriginTracedCallback)(Ipv4Address dst,
++                                               uint32_t answeredId,
++                                               uint32_t latestId);
++    /**
++     * TracedCallback signature: change of a VALID route, see RoutingTable::RouteEventCallback.
++     * @param [in] dst the destination
++     * @param [in] nextHop the next hop
++     * @param [in] event the event
++     * @param [in] when the time of the event
++     */
++    typedef void (*RouteEventTracedCallback)(Ipv4Address dst,
++                                             Ipv4Address nextHop,
++                                             RouteEvent event,
++                                             Time when);
++
+     /// constructor
+     RoutingProtocol();
+     ~RoutingProtocol() override;
+@@ -250,6 +297,23 @@ class RoutingProtocol : public Ipv4RoutingProtocol
+     bool m_enableHello;      ///< Indicates whether a hello messages enable
+     bool m_enableBroadcast;  ///< Indicates whether a a broadcast data packets forwarding enable
+ 
++    // Velocity-aware route selection (CMP625 project extension, not part of RFC 3561)
++    double m_velocityAlpha;    ///< Penalty weight alpha; 0 disables the extension (standard AODV)
++    double m_velocityMax;      ///< Maximum UAV speed V_max [m/s] used to normalize |v_i - v_j|
++    Time m_velocityDelayUnit;  ///< RREQ processing delay added per unit of normalized penalty
++    Time m_velocityMaxDelay;   ///< Upper bound for the velocity-dependent processing delay
++    bool m_velocityRandomControl; ///< Use the speed of a random node instead of the previous hop
++    /// Selects the random node; created on first use only (see VELOCITY_CONTROL_STREAM_BASE)
++    Ptr<UniformRandomVariable> m_velocityControlRv;
++
++    // Measurement only: these do not influence the protocol
++    std::map<Ipv4Address, uint32_t> m_latestRreqId; ///< Last RREQ ID originated per destination
++    TracedCallback<Time> m_rreqDelayTrace;          ///< Velocity delay of each RREQ copy
++    TracedCallback<Ipv4Address, uint32_t, bool> m_rreqOriginatedTrace;      ///< RREQ originated
++    TracedCallback<Ipv4Address, bool> m_rreqTimeoutTrace;                   ///< RREQ timed out
++    TracedCallback<Ipv4Address, uint32_t, uint32_t> m_rrepAtOriginTrace;    ///< RREP received
++    TracedCallback<Ipv4Address, Ipv4Address, RouteEvent, Time> m_routeEventTrace; ///< Route change
++
+     /// IP protocol
+     Ptr<Ipv4> m_ipv4;
+     /// Raw unicast socket per each IP interface, map socket -> iface address (IP + mask)
+@@ -381,6 +445,27 @@ class RoutingProtocol : public Ipv4RoutingProtocol
+      * @param src sender address
+      */
+     void RecvRequest(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address src);
++    /**
++     * Velocity-aware extension: time a received RREQ waits before it is processed,
++     *
++     * min(alpha * |v_self - v_src| / V_max * DelayUnit, MaxDelay), rounded to microseconds.
++     *
++     * With VelocityRandomControl, src is replaced by a random node other than this one and src.
++     * Velocities are read from the MobilityModel (simulation-level "oracle" abstraction; a real
++     * deployment would learn them from HELLO messages / GPS).
++     *
++     * @param src IPv4 address of the previous hop of the RREQ
++     * @return the delay, 0 if velocities are unavailable
++     */
++    Time GetVelocityDelay(Ipv4Address src);
++    /**
++     * Forward a change of the routing table to the RouteEvent trace source
++     * @param dst the destination
++     * @param nextHop the next hop
++     * @param event the event
++     * @param when the time of the event
++     */
++    void NotifyRouteEvent(Ipv4Address dst, Ipv4Address nextHop, RouteEvent event, Time when);
+     /**
+      * Receive RREP
+      * @param p packet
+@@ -426,10 +511,12 @@ class RoutingProtocol : public Ipv4RoutingProtocol
+      * @param toDst routing table entry to destination
+      * @param toOrigin routing table entry to originator
+      * @param gratRep indicates whether a gratuitous RREP should be unicast to destination
++     * @param rreqId ID of the answered RREQ (measurement only)
+      */
+     void SendReplyByIntermediateNode(RoutingTableEntry& toDst,
+                                      RoutingTableEntry& toOrigin,
+-                                     bool gratRep);
++                                     bool gratRep,
++                                     uint32_t rreqId);
+     /** Send RREP_ACK
+      * @param neighbor neighbor address
+      */
+diff --git a/src/aodv/model/aodv-rtable.cc b/src/aodv/model/aodv-rtable.cc
+index 1e6c7e4..987d9cd 100644
+--- a/src/aodv/model/aodv-rtable.cc
++++ b/src/aodv/model/aodv-rtable.cc
+@@ -218,6 +218,46 @@ RoutingTable::RoutingTable(Time t)
+ {
+ }
+ 
++void
++RoutingTable::ReportEntry(const RoutingTableEntry& rt)
++{
++    Ipv4Address dst = rt.GetDestination();
++    if (rt.GetFlag() != VALID)
++    {
++        ReportEnd(dst, ROUTE_REMOVED, Simulator::Now());
++        return;
++    }
++    auto [i, isNew] = m_reportedRoutes.insert({dst, rt.GetNextHop()});
++    if (!isNew && i->second == rt.GetNextHop())
++    {
++        return;
++    }
++    i->second = rt.GetNextHop();
++    if (!m_routeEventCallback.IsNull())
++    {
++        m_routeEventCallback(dst,
++                             rt.GetNextHop(),
++                             isNew ? ROUTE_UP : ROUTE_NEXT_HOP_CHANGED,
++                             Simulator::Now());
++    }
++}
++
++void
++RoutingTable::ReportEnd(Ipv4Address dst, RouteEvent event, Time when)
++{
++    auto i = m_reportedRoutes.find(dst);
++    if (i == m_reportedRoutes.end())
++    {
++        return;
++    }
++    Ipv4Address nextHop = i->second;
++    m_reportedRoutes.erase(i);
++    if (!m_routeEventCallback.IsNull())
++    {
++        m_routeEventCallback(dst, nextHop, event, when);
++    }
++}
++
+ bool
+ RoutingTable::LookupRoute(Ipv4Address id, RoutingTableEntry& rt)
+ {
+@@ -260,6 +300,7 @@ RoutingTable::DeleteRoute(Ipv4Address dst)
+     Purge();
+     if (m_ipv4AddressEntry.erase(dst) != 0)
+     {
++        ReportEnd(dst, ROUTE_REMOVED, Simulator::Now());
+         NS_LOG_LOGIC("Route deletion to " << dst << " successful");
+         return true;
+     }
+@@ -277,6 +318,10 @@ RoutingTable::AddRoute(RoutingTableEntry& rt)
+         rt.SetRreqCnt(0);
+     }
+     auto result = m_ipv4AddressEntry.insert(std::make_pair(rt.GetDestination(), rt));
++    if (result.second)
++    {
++        ReportEntry(result.first->second);
++    }
+     return result.second;
+ }
+ 
+@@ -296,6 +341,7 @@ RoutingTable::Update(RoutingTableEntry& rt)
+         NS_LOG_LOGIC("Route update to " << rt.GetDestination() << " set RreqCnt to 0");
+         i->second.SetRreqCnt(0);
+     }
++    ReportEntry(i->second);
+     return true;
+ }
+ 
+@@ -311,6 +357,7 @@ RoutingTable::SetEntryState(Ipv4Address id, RouteFlags state)
+     }
+     i->second.SetFlag(state);
+     i->second.SetRreqCnt(0);
++    ReportEntry(i->second);
+     NS_LOG_LOGIC("Route set entry state to " << id << ": new state is " << state);
+     return true;
+ }
+@@ -345,6 +392,7 @@ RoutingTable::InvalidateRoutesWithDst(const std::map<Ipv4Address, uint32_t>& unr
+             {
+                 NS_LOG_LOGIC("Invalidate route with destination address " << i->first);
+                 i->second.Invalidate(m_badLinkLifetime);
++                ReportEnd(i->first, ROUTE_BROKEN, Simulator::Now());
+             }
+         }
+     }
+@@ -364,6 +412,7 @@ RoutingTable::DeleteAllRoutesFromInterface(Ipv4InterfaceAddress iface)
+         {
+             auto tmp = i;
+             ++i;
++            m_reportedRoutes.erase(tmp->first);
+             m_ipv4AddressEntry.erase(tmp);
+         }
+         else
+@@ -394,7 +443,10 @@ RoutingTable::Purge()
+             else if (i->second.GetFlag() == VALID)
+             {
+                 NS_LOG_LOGIC("Invalidate route with destination address " << i->first);
++                // GetLifeTime() is negative here: how long ago the route expired
++                Time expired = Simulator::Now() + i->second.GetLifeTime();
+                 i->second.Invalidate(m_badLinkLifetime);
++                ReportEnd(i->first, ROUTE_EXPIRED, expired);
+                 ++i;
+             }
+             else
+diff --git a/src/aodv/model/aodv-rtable.h b/src/aodv/model/aodv-rtable.h
+index cd79172..51bae66 100644
+--- a/src/aodv/model/aodv-rtable.h
++++ b/src/aodv/model/aodv-rtable.h
+@@ -16,6 +16,7 @@
+ #ifndef AODV_RTABLE_H
+ #define AODV_RTABLE_H
+ 
++#include "ns3/callback.h"
+ #include "ns3/ipv4-route.h"
+ #include "ns3/ipv4.h"
+ #include "ns3/net-device.h"
+@@ -405,6 +406,19 @@ class RoutingTableEntry
+     Time m_blackListTimeout;
+ };
+ 
++/**
++ * @ingroup aodv
++ * @brief Changes of a VALID route reported to observers (CMP625 project, measurement only)
++ */
++enum RouteEvent
++{
++    ROUTE_UP,               //!< the route became VALID
++    ROUTE_NEXT_HOP_CHANGED, //!< the route stayed VALID but its next hop was replaced
++    ROUTE_BROKEN,           //!< invalidated by a link failure or a received RERR
++    ROUTE_EXPIRED,          //!< lifetime ran out
++    ROUTE_REMOVED,          //!< any other end (new search started or entry deleted)
++};
++
+ /**
+  * @ingroup aodv
+  * @brief The Routing table used by AODV protocol
+@@ -418,6 +432,22 @@ class RoutingTable
+      */
+     RoutingTable(Time t);
+ 
++    /**
++     * Callback for changes of VALID routes: destination, next hop, event, time of the event.
++     * For ROUTE_NEXT_HOP_CHANGED the next hop is the new one. ROUTE_EXPIRED is detected lazily
++     * (see Purge), so its time is the actual expiration time, which may be in the past.
++     */
++    typedef Callback<void, Ipv4Address, Ipv4Address, RouteEvent, Time> RouteEventCallback;
++
++    /**
++     * Set the observer of route changes. It must not modify the table.
++     * @param cb the callback
++     */
++    void SetRouteEventCallback(RouteEventCallback cb)
++    {
++        m_routeEventCallback = cb;
++    }
++
+     /// @name Handle lifetime of invalid route
+     //\{
+     /**
+@@ -507,6 +537,7 @@ class RoutingTable
+     void Clear()
+     {
+         m_ipv4AddressEntry.clear();
++        m_reportedRoutes.clear();
+     }
+ 
+     /// Delete all outdated entries and invalidate valid entry if Lifetime is expired
+@@ -530,6 +561,28 @@ class RoutingTable
+     std::map<Ipv4Address, RoutingTableEntry> m_ipv4AddressEntry;
+     /// Deletion time for invalid routes
+     Time m_badLinkLifetime;
++    /// Observer of route changes
++    RouteEventCallback m_routeEventCallback;
++    /**
++     * Next hop of every route last reported as VALID. Kept separately because copies of a
++     * RoutingTableEntry share one Ipv4Route: SetNextHop() on a copy also changes the stored
++     * entry, so the old next hop can not be recovered from the table itself in Update().
++     */
++    std::map<Ipv4Address, Ipv4Address> m_reportedRoutes;
++
++    /**
++     * Compare an entry with its last reported state and report the difference, if any.
++     * @param rt the entry as stored in the table
++     */
++    void ReportEntry(const RoutingTableEntry& rt);
++    /**
++     * Report the end of a route if it was last reported as VALID.
++     * @param dst the destination
++     * @param event the reason
++     * @param when the time at which the route ended
++     */
++    void ReportEnd(Ipv4Address dst, RouteEvent event, Time when);
++
+     /**
+      * const version of Purge, for use by Print() method
+      * @param table the routing table entry to purge
