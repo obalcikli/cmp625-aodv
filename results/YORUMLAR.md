@@ -1,5 +1,8 @@
 # Velocity-Aware AODV: sonuç yorumları
 
+> **Bu dosya v1 sonuçlarını anlatır.** Güncel v2 sonuçları: `YORUMLAR_V2.md`. Aşağıda "henüz yapılmadı"
+> denen rastgele gecikme kontrol deneyi v2'de yapıldı; son hop da artık cezaya giriyor.
+
 Hazırlayan: Claude Code, 25.12.2026 (aynı gün Cowork ile mutabakat sonrası düzeltildi). Kaynak: `results/*/raw/*.csv`.
 Yöntemin ve parametrelerin açıklaması: `../README.md`.
 

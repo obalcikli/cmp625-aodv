@@ -1,0 +1,5 @@
+nNodes=30 mobility=gm speed=10.000-10.000 alpha=0.000 run=12
+  PDR=80.582%  delay=26.977 ms  throughput=138.808 kbps
+  control: RREQ=6164 RREP=4875 RERR=531 RREP-ACK=0  NRL=2.058
+  hops=3.008  discoveries=218 attempts=312 timeouts=105 late RREP=11/215
+  velocity delay: mean=0.000 ms sd=0.000 ms at cap=0.000%  source routes=198 broken=182
