@@ -70,5 +70,5 @@ ortalamasıdır; aralıklar iki hareket modelini gösterir.
 - Komşu hızı simülatörden okunuyor (oracle); bu bilgiyi gerçekte paylaşmanın maliyeti ölçülmedi.
 - Grup hareketi denenmedi. Yalnızca maxDelay=50 ms sınandı; v1'deki α=16, 150 ms ayarı hakkında bir
   şey söylenemez.
-- Cowork'ün run 41-70 tekrarı henüz klasörde yok. Gelirse birincil sonuca eklenmez, ayrı bir doğrulama
-  olarak raporlanır.
+- Cowork'ün run 41-70 tekrarı (630 koşu, α=4) `v2_rep_cowork/results.csv` dosyasında; henüz analiz
+  edilmedi. Birincil sonuca eklenmez, ayrı bir doğrulama olarak raporlanır.
